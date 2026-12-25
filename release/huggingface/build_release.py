@@ -21,10 +21,12 @@ import hashlib
 import io
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +48,7 @@ SOURCE_DEPTH_DIGEST = "676c49134d4d044c7d84426cf8eeecf09302e74ca4aa548956f14b763
 CORE_ROW_COUNT = 738
 EXPECTED_SPLIT_ROWS = {"train": 3468, "validation": 1092}
 MAX_ROWS_PER_SHARD = 512
+DECODE_WORKERS = min(8, os.cpu_count() or 1)
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
 
 CORE_SOURCE_COLUMNS = (
@@ -208,6 +211,21 @@ def _footprint(value: Any) -> list[float]:
     return result
 
 
+def _material_bbox(material: np.ndarray) -> list[int] | None:
+    """Half-open ``[x0, y0, x1, y1]`` of the material pixels, or None if empty.
+
+    Row/column projections give the same box as the min/max over
+    ``np.where(material)`` without building one index pair per material pixel
+    (tens of megabytes for a 2496 px target).
+    """
+    rows = np.flatnonzero(material.any(axis=1))
+    if rows.size == 0:
+        return None
+    y0, y1 = int(rows[0]), int(rows[-1]) + 1
+    columns = np.flatnonzero(material[y0:y1].any(axis=0))
+    return [int(columns[0]), y0, int(columns[-1]) + 1, y1]
+
+
 def _trimmed_calibration(
     metadata_json: str,
     *,
@@ -235,17 +253,9 @@ def _trimmed_calibration(
         image.load()
     except Exception as exc:
         raise ReleaseBuildError("target_image is not a readable image") from exc
-    array = np.asarray(image)
-    material = array < 245
-    if not material.any():
+    bbox = _material_bbox(np.asarray(image) < 245)
+    if bbox is None:
         raise ReleaseBuildError("target_image contains no material")
-    ys, xs = np.where(material)
-    bbox = [
-        int(xs.min()),
-        int(ys.min()),
-        int(xs.max()) + 1,
-        int(ys.max()) + 1,
-    ]
     bbox_size = [bbox[2] - bbox[0], bbox[3] - bbox[1]]
     trimmed = {
         "bbox": bbox,
@@ -646,10 +656,13 @@ def build_release(*, dataset_root: Path, output: Path) -> dict[str, Any]:
         "validation": [project_model_row(row) for row in depth_validation_source],
     }
     core = {"train": [project_model_row(row) for row in core_depth_rows]}
-    references = {
-        "train": [project_reference_row(row) for row in depth_train_source],
-        "validation": [project_reference_row(row) for row in depth_validation_source],
-    }
+    # PNG decoding dominates this projection and releases the GIL. map() keeps
+    # row order and raises the first failing row's error, like the plain loop.
+    with ThreadPoolExecutor(max_workers=DECODE_WORKERS) as pool:
+        references = {
+            "train": list(pool.map(project_reference_row, depth_train_source)),
+            "validation": list(pool.map(project_reference_row, depth_validation_source)),
+        }
 
     for split in EXPECTED_SPLIT_ROWS:
         if [row["opaque_id"] for row in depth[split]] != [

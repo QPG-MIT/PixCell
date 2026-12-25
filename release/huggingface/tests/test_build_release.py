@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import numpy as np
 import pyarrow.parquet as pq
 import pytest
 
@@ -14,6 +15,7 @@ from release.huggingface.build_release import (
     MODEL_COLUMNS,
     REFERENCE_COLUMNS,
     ReleaseBuildError,
+    _material_bbox,
     assert_core_ordered_subset,
     assert_frozen_sources,
     build_release,
@@ -91,6 +93,24 @@ def test_descendant_reference_derives_calibration_from_target_raster():
     assert set(calibration) == set(CALIBRATION_COLUMNS)
     assert calibration["footprint_um"] == source["footprint_um"]
     assert all(value > 0 for value in calibration["scale_px_per_um"])
+
+
+def test_material_bbox_is_the_extent_of_the_material_pixels():
+    rng = np.random.default_rng(0)
+    masks = [np.zeros((5, 7), bool), np.ones((5, 7), bool)]
+    for pixel in ((0, 0), (0, 6), (4, 0), (4, 6), (2, 3)):
+        masks.append(np.zeros((5, 7), bool))
+        masks[-1][pixel] = True
+    for density in (0.002, 0.02, 0.5):
+        masks += [rng.random(rng.integers(1, 40, size=2)) < density for _ in range(200)]
+    for mask in masks:
+        ys, xs = np.where(mask)
+        expected = (
+            [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1]
+            if ys.size
+            else None
+        )
+        assert _material_bbox(mask) == expected
 
 
 def test_shard_plan_is_bounded_and_complete():
