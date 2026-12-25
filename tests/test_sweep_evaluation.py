@@ -25,6 +25,27 @@ c.write_gds(Path(__file__).parent / "device.gds")
 '''
 
 
+# The same two guides written with gdstk. Each grid point is a fresh interpreter,
+# and importing gdsfactory costs ~2 s of it; the grid tests check run_sweep's
+# bookkeeping, not the library that drew the polygons.
+GRID_SCRIPT = '''
+import gdstk
+from pathlib import Path
+
+gap_um = 1.0
+length_um = 8.0
+width_um = 0.6
+
+library = gdstk.Library()
+cell = library.new_cell("device")
+for sign in (+1, -1):
+    y = sign * (gap_um + width_um) / 2
+    cell.add(gdstk.rectangle((0, y - width_um / 2), (length_um, y + width_um / 2),
+                             layer=1, datatype=0))
+library.write_gds(str(Path(__file__).parent / "device.gds"))
+'''
+
+
 def test_patch_tunables_replaces_values():
     out = se.patch_tunables(TINY_SCRIPT, {"gap_um": 0.25, "length_um": 12.5})
     assert "gap_um = 0.25" in out
@@ -44,11 +65,17 @@ def test_build_gds_and_guide_centers(tmp_path):
     assert len(centers) == 2
     assert centers[0] > 0 > centers[1]  # top first
     assert abs(centers[0] - 0.8) < 0.05 and abs(centers[1] + 0.8) < 0.05
+    # gdsfactory adds a $$$CONTEXT_INFO$$$ top cell, which run_sweep must skip.
+    assert se._gds_xmin(gds) == pytest.approx(0.0, abs=1e-3)
+
+    (tmp_path / "grid").mkdir()
+    grid_gds = se.build_gds(GRID_SCRIPT, tmp_path / "grid")
+    assert se.guide_centers(grid_gds, x=4.0) == pytest.approx(centers, abs=1e-3)
 
 
 def test_dry_run_builds_full_grid(tmp_path):
     script = tmp_path / "dev.py"
-    script.write_text(TINY_SCRIPT)
+    script.write_text(GRID_SCRIPT)
     out = tmp_path / "matrix.json"
     res = se.run_sweep(str(script), _stack(tmp_path), fom="coupling_ratio",
                        sweep={"gap_um": [0.4, 0.6], "length_um": [6.0, 8.0, 10.0]},
@@ -56,12 +83,13 @@ def test_dry_run_builds_full_grid(tmp_path):
     assert res["status"] == "dry_run"
     assert len(res["cells"]) == 6
     assert res["cells"][0]["params"] == {"gap_um": 0.4, "length_um": 6.0}
+    assert [cell.get("n_in_guides") for cell in res["cells"]] == [2] * 6  # every point built
     assert json.loads(out.read_text())["axes"]["length_um"] == [6.0, 8.0, 10.0]
 
 
 def test_budget_abort_starts_nothing(tmp_path, monkeypatch):
     script = tmp_path / "dev.py"
-    script.write_text(TINY_SCRIPT)
+    script.write_text(GRID_SCRIPT)
     started = []
     monkeypatch.setattr(se, "_make_simulation", lambda gds, stack, key: object())
     monkeypatch.setattr(se, "_read_api_key", lambda: "k")
@@ -80,7 +108,7 @@ def test_budget_abort_starts_nothing(tmp_path, monkeypatch):
 
 def test_unsupported_fom_rejected(tmp_path):
     script = tmp_path / "dev.py"
-    script.write_text(TINY_SCRIPT)
+    script.write_text(GRID_SCRIPT)
     with pytest.raises(ValueError, match="unsupported fom"):
         se.run_sweep(str(script), _stack(tmp_path), fom="magic",
                      sweep={"gap_um": [0.4]}, budget_fc=1.0)

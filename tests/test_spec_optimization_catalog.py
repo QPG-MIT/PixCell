@@ -27,16 +27,20 @@ FAKE_STACK = {
 
 # Minimal script honoring the contract: real GDS written, lengths.json shape
 # injected per test via the SHAPE placeholder (computed values, tiny geometry).
+# gdstk, not gdsfactory: these tests judge lengths.json shapes, and every one
+# starts a fresh interpreter, where importing gdsfactory costs ~2 s and gdstk
+# ~0.05 s. tests/test_spec_optimization.py runs the gdsfactory form.
 SHAPE_SCRIPT = textwrap.dedent("""
     import json
     from pathlib import Path
 
-    import gdsfactory as gf
+    import gdstk
 
     out_dir = Path(__file__).parent
-    c = gf.Component()
-    c << gf.components.rectangle(size=(5.0, 0.5), layer=(1, 0))
-    c.write_gds(out_dir / "device.gds")
+    library = gdstk.Library()
+    cell = library.new_cell("device")
+    cell.add(gdstk.rectangle((0, 0), (5.0, 0.5), layer=1, datatype=0))
+    library.write_gds(str(out_dir / "device.gds"))
     (out_dir / "lengths.json").write_text(json.dumps(SHAPE))
     """)
 
