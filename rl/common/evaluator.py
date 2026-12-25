@@ -27,6 +27,7 @@ from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -140,6 +141,29 @@ def _is_apptainer_infrastructure_failure(
     ):
         return True
     return False
+
+
+@lru_cache(maxsize=1)
+def _font_list_seed() -> tuple[str, bytes] | None:
+    """The launch user's matplotlib font list, or None if it cannot be found.
+
+    ``import gdsfactory`` imports ``matplotlib.font_manager``, which scans every
+    system font when its cache directory is empty. A candidate's HOME is a
+    fresh directory, so without a seed every candidate repeats that scan
+    (about ten seconds on macOS, inside the candidate's own timeout).
+
+    The bytes are kept, not the path: candidates run as the launch user, so one
+    could delete or change the file that later ones are given.
+    """
+
+    try:
+        import matplotlib
+        from matplotlib import font_manager
+
+        name = f"fontlist-v{font_manager.FontManager.__version__}.json"
+        return name, (Path(matplotlib.get_cachedir()) / name).read_bytes()
+    except Exception:  # noqa: BLE001 - only an optimisation; the child can rescan
+        return None
 
 
 def _restore_writable_dirs(root: Path) -> None:
@@ -332,6 +356,7 @@ class PixCellEvaluator:
             {
                 "HOME": str(workdir),
                 "MPLBACKEND": "Agg",
+                "MPLCONFIGDIR": str(workdir / ".matplotlib"),
                 "MKL_NUM_THREADS": "1",
                 "NUMEXPR_NUM_THREADS": "1",
                 "OMP_NUM_THREADS": "1",
@@ -374,6 +399,13 @@ class PixCellEvaluator:
     ) -> tuple[EvaluationStatus, str | None]:
         script = workdir / "device.py"
         script.write_text(source, encoding="utf-8")
+        seed = _font_list_seed()
+        if seed is not None:
+            # A private copy: candidates never share a writable cache.
+            name, font_list = seed
+            font_cache = workdir / ".matplotlib"
+            font_cache.mkdir(exist_ok=True)
+            (font_cache / name).write_bytes(font_list)
         log_path = workdir / "execution.log"
         command = [
             sys.executable,

@@ -126,4 +126,5 @@ def test_child_environment_is_allowlisted(monkeypatch, tmp_path):
     assert "SSH_AUTH_SOCK" not in environment
     assert environment["HOME"] == str(tmp_path)
     assert environment["TMPDIR"] == str(tmp_path)
+    assert environment["MPLCONFIGDIR"] == str(tmp_path / ".matplotlib")
     assert environment["PYTHONNOUSERSITE"] == "1"
