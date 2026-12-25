@@ -11,6 +11,8 @@ import json
 import math
 import re
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +25,7 @@ from release.huggingface.build_release import (
     CALIBRATION_COLUMNS,
     CORE_ROW_COUNT,
     CORE_SOURCE_COLUMNS,
+    DECODE_WORKERS,
     EXPECTED_SPLIT_ROWS,
     FORBIDDEN_MODEL_COLUMNS,
     MANIFEST_SCHEMA_VERSION,
@@ -128,34 +131,59 @@ def _footprint(value: Any) -> list[float]:
     return footprint
 
 
+@lru_cache(maxsize=None)
+def _raster_extent(payload: bytes) -> tuple[tuple[int, int, int, int], tuple[int, int]]:
+    """Material bbox (half-open) and pixel size of one target PNG.
+
+    Pure in the PNG bytes, and cached: most targets are needed twice, once for
+    the expected row and once for the payload check on the released row.
+    """
+    try:
+        image = Image.open(io.BytesIO(payload)).convert("L")
+        image.load()
+    except Exception as exc:
+        raise ReleaseValidationError("target_image is not readable") from exc
+    material = np.asarray(image) < 245
+    rows = np.flatnonzero(material.any(axis=1))
+    if rows.size == 0:
+        raise ReleaseValidationError("target_image contains no material")
+    y0, y1 = int(rows[0]), int(rows[-1]) + 1
+    columns = np.flatnonzero(material[y0:y1].any(axis=0))
+    return (int(columns[0]), y0, int(columns[-1]) + 1, y1), (image.width, image.height)
+
+
+def _warm_raster_extents(rows: Sequence[Mapping[str, Any]]) -> None:
+    """Decode targets in parallel (PNG decoding releases the GIL).
+
+    Failures are neither cached nor reported here: the ordered checks in
+    validate_release decode the same payload again and raise as before.
+    """
+
+    def warm(row: Mapping[str, Any]) -> None:
+        try:
+            _raster_extent(_embedded_bytes(row["target_image"], field="target_image"))
+        except ReleaseValidationError:
+            pass
+
+    with ThreadPoolExecutor(max_workers=DECODE_WORKERS) as pool:
+        for _ in pool.map(warm, rows):
+            pass
+
+
 def _calibration_from_target(
     target_image: Any,
     footprint_um: Any,
 ) -> dict[str, Any]:
     payload = _embedded_bytes(target_image, field="target_image")
     footprint = _footprint(footprint_um)
-    try:
-        image = Image.open(io.BytesIO(payload)).convert("L")
-        image.load()
-    except Exception as exc:
-        raise ReleaseValidationError("target_image is not readable") from exc
-    array = np.asarray(image)
-    material = array < 245
-    if not material.any():
-        raise ReleaseValidationError("target_image contains no material")
-    ys, xs = np.where(material)
-    bbox = [
-        int(xs.min()),
-        int(ys.min()),
-        int(xs.max()) + 1,
-        int(ys.max()) + 1,
-    ]
+    extent, image_size = _raster_extent(payload)
+    bbox = list(extent)
     bbox_size = [bbox[2] - bbox[0], bbox[3] - bbox[1]]
     return {
         "bbox": bbox,
         "bbox_size_px": bbox_size,
         "footprint_um": footprint,
-        "image_size_px": [image.width, image.height],
+        "image_size_px": list(image_size),
         "offset": bbox[:2],
         "scale_px_per_um": [
             bbox_size[0] / footprint[0],
@@ -696,6 +724,8 @@ def validate_release(*, release_root: Path, dataset_root: Path) -> dict[str, Any
         split: _load_source_rows(depth_source_paths(dataset_root, split))
         for split in EXPECTED_SPLIT_ROWS
     }
+    for rows in depth_source.values():
+        _warm_raster_extents(rows)
     core_depth_source = _core_ordered_subset(
         core_source,
         depth_source["train"],
@@ -809,6 +839,7 @@ def validate_release(*, release_root: Path, dataset_root: Path) -> dict[str, Any
             observed_references[split],
             label=f"references/{split}",
         )
+    _raster_extent.cache_clear()
 
     configurations = manifest.get("configurations")
     if not isinstance(configurations, Mapping):
